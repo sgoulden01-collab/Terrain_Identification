@@ -1,0 +1,89 @@
+from pathlib import Path
+from PIL import Image
+
+def analyze_image_folders(root_directory):
+    root_path = Path(root_directory)
+
+    #incase im an idiot
+    if not root_path.exists():
+        print(f"Error: The directory '{root_directory}' does not exist.")
+        return []
+
+    
+    image_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"}
+    results_array = []
+    
+    # Iterate through all subdirectories in root directory
+    for folder in sorted(root_path.iterdir()):
+        if folder.is_dir():
+            folder_name = folder.name
+            
+            # Find all image files 
+            images = [
+                f for f in folder.iterdir() 
+                if f.is_file() and f.suffix.lower() in image_extensions
+            ]
+            
+            # Check if there are exactly two images
+            if len(images) == 2:
+                try:
+                    img1_path, img2_path = images[0], images[1]
+                    
+                    with Image.open(img1_path) as img1, Image.open(img2_path) as img2:
+                        dim1 = f"{img1.size[0]}x{img1.size[1]}"
+                        dim2 = f"{img2.size[0]}x{img2.size[1]}"
+                        
+                        # Binary homogeneity flag: 1 if match, 0 if mismatch
+                        if img1.size == img2.size:
+                            flag = 1
+                        else:
+                            flag = 0
+                            
+                    results_array.append([folder_name, dim1, dim2, flag])
+                            
+                except Exception as e:
+                    # Erroneous folder due to corruption or read failure or somthing else
+                    results_array.append([folder_name, "", "", f"Error: Failed to read images ({e})"])
+                    
+            else:
+                # Erroneous image count
+                results_array.append([folder_name, "", "", f"Error: Invalid image count ({len(images)} found, requires 2)"])
+                
+    return results_array
+
+def process_and_analyze_results(results_array):
+    if not results_array:
+        print("No data to process.")
+        return
+
+    total_folders = len(results_array)
+    
+    erroneous_folders = [row[0] for row in results_array if str(row[3]).find("Error") != -1]
+    matching_folders = [row[0] for row in results_array if row[3] == 1]
+    mismatch_folders = [row[0] for row in results_array if row[3] == 0]
+
+    # Print summary 
+    print("=" * 50)
+    print("Directory Processing Summary")
+    print("=" * 50)
+    print(f"Total folders scanned: {total_folders}")
+    print(f"Homogeneous folders (Match = 1): {len(matching_folders)}")
+    print(f"Heterogeneous folders (Mismatch = 0): {len(mismatch_folders)}")
+    print(f"Erroneous folders: {len(erroneous_folders)}")
+    
+    print("\n" + "=" * 50)
+    print("Analysis of Erroneous Folders (based on 4th column):")
+    print("=" * 50)
+    
+    if erroneous_folders:
+        for err_folder in erroneous_folders:
+            print(f"- {err_folder}")
+    else:
+        print("No erroneous folders found. All folders contained exactly 2 valid images of the same size.")
+
+if __name__ == "__main__":
+
+    target_directory = "/Users/samgoulden/Developer/AI Coursework/Dataset - Yamaha-CMU Off-Road Dataset/yamaha_v0"
+    
+    array_output = analyze_image_folders(target_directory)
+    process_and_analyze_results(array_output)
