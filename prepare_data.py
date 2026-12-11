@@ -1,31 +1,17 @@
-"""
-prepare_data.py - Stage 1 preprocessing for the YCOR terrain-segmentation coursework.
-Runs once on a laptop; the output folder (or zip) is uploaded to Google Drive for Colab.
+# =============================================================================================
+# prepare_data.py - pre-processing into the "prepared" folder (data preparation)
+#
+#   - renumbers the original label palette (1-8) to classes 0-7, with void as 255 (ignored)
+#   - resizes photos (bilinear) and masks (nearest neighbour) to 512x272 for the FCN
+#   - keeps full-size masks (masks_full) so every model is scored at full resolution
+#   - optionally swaps in the corrected (cleaned) masks from --corrected
+#   - computes, from the TRAINING split only, the per-channel mean / std for normalisation and
+#     the median-frequency class weights (capped at 10x)
+#   - writes meta.json and copies splits.csv
+# Run twice: with --corrected (-> prepared) and without (-> prepared_original), so results can be
+# scored against both the corrected and the original labels.
+# =============================================================================================
 
-Steps
-  6. Renumber classes: original palette indices 1-8 -> 0-7, void (0, white) -> IGNORE (255).
-     All 8 classes are kept; nothing is merged.
-  7. Resize to WIDTH x HEIGHT (default 512 x 272, half size):
-       photos  -> bilinear, saved as PNG (no second round of JPEG loss)
-       masks   -> nearest-neighbour, saved as palette PNG (values 0-7 and 255)
-     Full-size renumbered masks are also saved, because scoring is done at full size.
-  8. Normalisation values: per-channel mean and standard deviation of the TRAINING photos only
-     (computed on the resized photos, i.e. what the models will see).
-  9. Class weights from TRAINING pixel counts (resized masks, void ignored):
-     median-frequency balancing, w_c = median(freq) / freq_c, capped at MAX_WEIGHT_RATIO x the
-     smallest weight, so the rare and noisy puddle class cannot dominate the loss.
-
-Splits come from splits.csv (make_splits.py). Images marked "buffer" are kept in the output
-but flagged, and must not be used for training, validation or testing.
-
-Optional: --corrected points to a folder of cleaned test masks (iidXXXXXX.png, original palette).
-When given, those masks replace the originals for the matching images. Re-run after cleaning.
-
-Usage
-  python prepare_data.py --data yamaha_v0 --splits splits.csv --out prepared --zip
-  python prepare_data.py --data yamaha_v0 --splits splits.csv --corrected labels_corrected --out prepared --zip
-Requires numpy and Pillow.
-"""
 import argparse
 import csv
 import json
@@ -39,39 +25,57 @@ CLASS_NAMES = ["smooth_trail", "grass", "rough_trail", "puddle",
                "obstacle", "low_vegetation", "high_vegetation", "sky"]
 CLASS_COLOURS = [(178, 176, 153), (128, 255, 0), (156, 76, 30), (255, 0, 128),
                  (255, 0, 0), (0, 160, 0), (40, 80, 0), (1, 88, 255)]
+# IGNORE: void label value; MAX_WEIGHT_RATIO: cap on largest / smallest class weight
 IGNORE = 255
 MAX_WEIGHT_RATIO = 10.0
 
-# original palette index -> new index (0 = void in the original palette)
+# Lookup table: original palette index 1-8 -> class 0-7; index 0 (void) and anything else -> 255.
 REMAP = np.full(256, IGNORE, np.uint8)
 for i in range(8):
     REMAP[i + 1] = i
 
 
+# Colour palette for the saved masks (class colours; everything else white).
 def palette():
-    p = [255, 255, 255] * 256                     # unused entries and IGNORE shown white
+    p = [255, 255, 255] * 256
     for i, c in enumerate(CLASS_COLOURS):
         p[3 * i:3 * i + 3] = c
     return p
 
 
+# Saves a class-number array as a palette PNG (values stay 0-7 / 255; colours only for viewing).
 def save_mask(arr, path):
     im = Image.fromarray(arr, mode="P")
     im.putpalette(palette())
     im.save(path)
 
 
+# Colours used in RGB label images, in palette order (index 0 = void = white).
+ORIGINAL_COLOURS = [(255, 255, 255)] + CLASS_COLOURS
+
+
+# Reads a label image as class numbers 0-7 / 255. Palette images are remapped directly; RGB
+# images (e.g. corrected masks) are matched colour-by-colour, and any pixel that is not an exact
+# class colour stops the run.
 def load_original_mask(path):
     im = Image.open(path)
-    if im.mode != "P":
-        raise SystemExit(f"{path}: expected a palette-mode PNG, got {im.mode}")
-    raw = np.asarray(im)
-    bad = np.setdiff1d(np.unique(raw), np.arange(9))
-    if bad.size:
-        raise SystemExit(f"{path}: unexpected palette indices {bad.tolist()}")
+    if im.mode == "P":
+        raw = np.asarray(im)
+        bad = np.setdiff1d(np.unique(raw), np.arange(9))
+        if bad.size:
+            raise SystemExit(f"{path}: unexpected palette indices {bad.tolist()}")
+        return REMAP[raw]
+    rgb = np.asarray(im.convert("RGB")).astype(np.int32)
+    key = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
+    raw = np.full(key.shape, 255, np.uint8)
+    for i, (r, g, b) in enumerate(ORIGINAL_COLOURS):
+        raw[key == ((r << 16) | (g << 8) | b)] = i
+    if (raw == 255).any():
+        raise SystemExit(f"{path}: {(raw == 255).sum()} pixels are not exact class colours")
     return REMAP[raw]
 
 
+# Pre-processing pipeline over every image.
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True, help="yamaha_v0 folder (originals, read only)")
@@ -83,6 +87,7 @@ def main():
     ap.add_argument("--zip", action="store_true", help="also write <out>.zip for Google Drive")
     args = ap.parse_args()
 
+    # ---- every image must have a split from make_splits.py
     split_of = {int(r["image_id"]): r["split"] for r in csv.DictReader(open(args.splits))}
     ids = sorted(int(d[3:]) for d in os.listdir(args.data) if d.startswith("iid"))
     missing = [k for k in ids if k not in split_of]
@@ -92,6 +97,7 @@ def main():
     for sub in ("images", "masks", "masks_full"):
         os.makedirs(os.path.join(args.out, sub), exist_ok=True)
 
+    # ---- running totals for the training statistics and per-split class presence
     size = (args.width, args.height)
     ch_sum = np.zeros(3)
     ch_sq = np.zeros(3)
@@ -100,10 +106,12 @@ def main():
     presence = {s: np.zeros(8, int) for s in set(split_of.values())}
     corrected_used = []
 
+    # ---- per image
     for n, k in enumerate(ids, 1):
         name = f"iid{k:06d}"
         src = os.path.join(args.data, name)
         mask_path = os.path.join(src, "labels.png")
+        # use the corrected mask when one exists for this image
         if args.corrected:
             cand = os.path.join(args.corrected, f"{name}.png")
             if os.path.exists(cand):
@@ -115,6 +123,7 @@ def main():
         if full.shape != (rgb.height, rgb.width):
             raise SystemExit(f"{name}: image and mask sizes differ")
 
+        # resize: photo bilinear, mask nearest neighbour (no invented class values); keep the full mask
         small_rgb = rgb.resize(size, Image.BILINEAR)
         small_mask = np.asarray(Image.fromarray(full).resize(size, Image.NEAREST))
 
@@ -122,6 +131,7 @@ def main():
         save_mask(small_mask, os.path.join(args.out, "masks", f"{name}.png"))
         save_mask(full, os.path.join(args.out, "masks_full", f"{name}.png"))
 
+        # training images only: accumulate colour sums and class pixel counts
         split = split_of[k]
         presence[split] += np.array([(small_mask == c).any() for c in range(8)])
         if split == "train":
@@ -133,13 +143,17 @@ def main():
         if n % 200 == 0:
             print(f"{n}/{len(ids)}")
 
+    # ---- normalisation statistics (training photos)
     mean = ch_sum / n_px
     std = np.sqrt(ch_sq / n_px - mean ** 2)
+    # ---- median-frequency class weights: median frequency / class frequency, capped so the
+    # largest weight is at most 10x the smallest, then scaled so the smallest weight is 1
     freq = train_counts / train_counts.sum()
     w = np.median(freq) / np.maximum(freq, 1e-12)
     w = np.minimum(w, MAX_WEIGHT_RATIO * w.min())
     w = w / w.min()
 
+    # ---- meta.json: classes, sizes, normalisation, class weights, split counts, corrected-mask list
     meta = {
         "classes": CLASS_NAMES,
         "ignore_index": IGNORE,
@@ -167,6 +181,7 @@ def main():
         print(f"  {s:13s}", " ".join(f"{c[:8]}={v}" for c, v in d.items()))
     if args.corrected:
         print(f"corrected masks used for {len(corrected_used)} images")
+    # ---- optional zip for uploading to Google Drive
     if args.zip:
         path = shutil.make_archive(args.out, "zip", root_dir=os.path.dirname(os.path.abspath(args.out)),
                                    base_dir=os.path.basename(os.path.abspath(args.out)))
